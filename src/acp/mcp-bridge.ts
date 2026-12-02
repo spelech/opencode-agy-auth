@@ -22,7 +22,9 @@ export interface BridgeCall {
   input: unknown;
 }
 
-export type ToolOutcome = { text: string; isError: boolean };
+export type ToolImage = { data: string; mimeType: string };
+/** An OpenCode tool result as agy sees it: text plus optional base64 images. */
+export type ToolOutcome = { text: string; isError: boolean; images?: ToolImage[] };
 
 const TOOL_SUMMARY_KEY = "toolSummary";
 
@@ -56,6 +58,10 @@ interface Entry {
   settle?: (outcome: ToolOutcome) => void;
   timer?: ReturnType<typeof setTimeout>;
 }
+
+/** Returned when agy calls an OpenCode tool during a side call (title, summary, compaction). */
+export const SIDE_CALL_TOOL_TEXT =
+  "OpenCode tools are not available in this request. Answer with text only, without calling tools.";
 
 export class PendingTools {
   private readonly entries = new Map<string, Entry>();
@@ -205,8 +211,11 @@ export class McpBridge {
     tools: BridgeToolDef[];
     pending: PendingTools;
     log?: (msg: string) => void;
+    /** When false, the tools are listed but every call is refused (side calls). Default true. */
+    callable?: boolean;
   }): Promise<McpBridge> {
     const { tools, pending, log } = opts;
+    const callable = opts.callable ?? true;
     const ajv = new Ajv({ strict: false, allErrors: true });
     const validators = new Map<string, ValidateFunction>();
     for (const tool of tools) {
@@ -241,6 +250,7 @@ export class McpBridge {
       mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
         const name = request.params.name;
         if (!tools.some((t) => t.name === name)) return errorResult(`Unknown OpenCode tool: ${name}`);
+        if (!callable) return errorResult(SIDE_CALL_TOOL_TEXT);
         const input = stripToolSummary(request.params.arguments ?? {});
         const validate = validators.get(name);
         if (validate && !validate(input)) {
@@ -251,7 +261,10 @@ export class McpBridge {
         }
         const outcome = await pending.claim(name, input);
         return {
-          content: [{ type: "text" as const, text: outcome.text }],
+          content: [
+            { type: "text" as const, text: outcome.text },
+            ...(outcome.images ?? []).map((i) => ({ type: "image" as const, data: i.data, mimeType: i.mimeType })),
+          ],
           ...(outcome.isError ? { isError: true } : {}),
         };
       });

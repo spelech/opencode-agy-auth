@@ -18,7 +18,7 @@ import {
   type PromptResult,
 } from "./process";
 import type { SessionRecord, SessionStore } from "./session-sync";
-import { StreamMapper } from "./stream-map";
+import { StreamMapper, classifyToolCall } from "./stream-map";
 
 /** One resolved credential for a call. `identity` is non-secret (never the raw key). */
 export interface AgyAuth {
@@ -48,6 +48,11 @@ export interface AgyAcpDeps {
   cancelSettleTimeoutMs?: number;
   /** agy idle-kill delay (tests); defaults to IDLE_TIMEOUT_MS. */
   idleTimeoutMs?: number;
+  /**
+   * Last non-empty tool list of a primary call. Side calls advertise it so their
+   * agy process does not rewrite agy's shared bridge schema cache with fewer tools.
+   */
+  lastTools?: BridgeToolDef[];
 }
 
 export type TurnEvent =
@@ -78,6 +83,10 @@ export class LiveTurn {
   done: Promise<void> = Promise.resolve();
   detachAbort?: () => void;
   interruptWrite?: Promise<void>;
+  /** True once agy streamed answer text or a tool call (thinking alone does not count). */
+  answered = false;
+  /** Latest context use agy reported through `usage_update` (tokens). */
+  contextUsed?: number;
 
   setAbortSignal(signal: AbortSignal | undefined, onAbort: (reason: unknown) => void): void {
     this.detachAbort?.();
@@ -93,8 +102,12 @@ export interface LiveSessionConfig {
   key: string | undefined;
   fingerprint: string;
   tools: BridgeToolDef[];
+  /** Side call: list the tools for agy's schema cache but refuse every call; no bridge wait. */
+  sideCall?: boolean;
   session: NewSessionParams;
   auth: AgyAuth;
+  /** agy session id stored for this OpenCode session; resumed instead of opening a new one when set. */
+  resumeId?: string;
 }
 
 function definedOnly<T extends object>(o: T | undefined): Partial<T> {
@@ -109,6 +122,8 @@ export class LiveSession implements PoolEntry {
   turn?: LiveTurn;
   dead = false;
   record?: SessionRecord;
+  /** True while the current agy session was resumed from the store (it already holds the history). */
+  resumed = false;
   readonly claimed = new Set<string>();
   readonly callOrder: string[] = [];
   private readonly toolCalls = new Map<string, AcpToolCall>();
@@ -144,7 +159,12 @@ export class LiveSession implements PoolEntry {
       softTimeoutMs: deps.softTimeoutMs ?? MCP_SOFT_TIMEOUT_MS,
       onClaim: (id) => live?.markClaimed(id),
     });
-    const bridge = await McpBridge.start({ tools: config.tools, pending, log: (m) => deps.log("warn", m) });
+    const bridge = await McpBridge.start({
+      tools: config.tools,
+      pending,
+      log: (m) => deps.log("warn", m),
+      callable: !config.sideCall,
+    });
     let proc: AgyAcpProcess | undefined;
     try {
       proc = await AgyAcpProcess.start({
@@ -160,10 +180,10 @@ export class LiveSession implements PoolEntry {
         ...(deps.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: deps.idleTimeoutMs }),
       });
       live = new LiveSession(proc, bridge, pending, config, deps.log);
-      const models = await live.openSession();
+      const models = config.resumeId ? await live.resumeOrOpen(config.resumeId) : await live.openSession();
       deps.onAuthStatus?.(undefined);
       deps.onModels?.(models);
-      if (config.tools.length > 0) {
+      if (config.tools.length > 0 && !config.sideCall) {
         const connected = await bridge.waitForClient(deps.bridgeConnectTimeoutMs ?? BRIDGE_CONNECT_TIMEOUT_MS);
         if (!connected) throw new AgyAcpError("bridge_unreachable", BRIDGE_NOT_CONNECTED_TEXT);
       }
@@ -189,17 +209,38 @@ export class LiveSession implements PoolEntry {
     const res = await this.proc.newSession(this.config.session);
     this.agySessionId = res.sessionId;
     this.record = undefined;
+    this.resumed = false;
     return res.models;
+  }
+
+  /**
+   * Reattaches the stored agy session so history and prompt cache survive a process restart.
+   * Falls back to a new session when agy cannot resume it (expired, deleted, other machine).
+   */
+  async resumeOrOpen(sessionId: string): Promise<AcpModelInfo[]> {
+    try {
+      const res = await this.proc.resumeSession(sessionId, this.config.session);
+      this.agySessionId = res.sessionId;
+      this.resumed = true;
+      return res.models;
+    } catch (error) {
+      if (this.dead) throw error;
+      const detail = error instanceof Error ? error.message : String(error);
+      this.log("warn", `agy session/resume failed, opening a new session: ${detail}`);
+      return this.openSession();
+    }
   }
 
   private onPermission(req: AcpPermissionRequest): AcpPermissionResponse {
     const id = req.toolCall?.toolCallId;
     const toolCall = { ...this.toolCalls.get(id), ...definedOnly(req.toolCall) } as AcpToolCall;
     const { response, allowed } = decidePermission({ ...req, toolCall });
-    if (allowed) {
+    if (allowed && classifyToolCall(toolCall).kind === "bridge" && !this.config.sideCall) {
+      // Bridge calls wait on OpenCode; allowed built-ins (read_file) run inside agy.
+      // Side-call bridges refuse calls themselves, so nothing waits on OpenCode.
       this.turn?.parked.add(id);
       this.turn?.signal.fire();
-    } else {
+    } else if (!allowed) {
       this.log("warn", `agy-acp: rejected agy tool ${toolCall.name ?? "(unknown)"} (call ${id})`);
     }
     return response;
@@ -220,7 +261,13 @@ export class LiveSession implements PoolEntry {
         const merged = { ...this.toolCalls.get(u.toolCallId), ...definedOnly(u as AcpToolCall) } as AcpToolCall;
         this.toolCalls.set(u.toolCallId, merged);
       }
+      if (u.sessionUpdate === "usage_update" && typeof u.used === "number") turn.contextUsed = u.used;
       const ev = turn.mapper.map(u);
+      if (ev.bridgeCall && this.config.sideCall) {
+        // Refused by the side-call bridge: never surface it to OpenCode as a tool call.
+        ev.parts = ev.parts.filter((p) => !(p.type === "tool-call" && p.toolCallId === ev.bridgeCall!.callId));
+        ev.bridgeCall = undefined;
+      }
       if (ev.bridgeCall) {
         this.pending.expect(ev.bridgeCall);
         this.callOrder.push(ev.bridgeCall.callId);

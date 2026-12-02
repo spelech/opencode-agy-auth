@@ -13,7 +13,6 @@ import { placeholderPackage } from "../../src/acp/register-catalog";
 import { createGoogleAgyAcp } from "../../src/acp/sdk-placeholder";
 import { AgyProcessPool } from "../../src/acp/process";
 import { SessionStore } from "../../src/acp/session-sync";
-import { resetAgyTosWarningForTesting } from "../../src/plugin/tos-warning";
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 const fakeAgent = path.resolve(here, "../fixtures/fake-acp-agent.mjs");
@@ -25,6 +24,17 @@ const NEW = {
   reply: { sessionId: "s1", models: { availableModels: [{ modelId: "gemini-3.8-flash-high" }], currentModelId: "gemini-3.8-flash-high" } },
 };
 const END = { stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 1 } };
+/** A prompt step that answers with text (a thinking-only turn is an error). */
+const PROMPT_OK = {
+  expect: "session/prompt",
+  notify: [
+    {
+      method: "session/update",
+      params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } },
+    },
+  ],
+  reply: END,
+};
 
 interface Recorder {
   providers: Map<string, any>;
@@ -50,7 +60,6 @@ beforeEach(() => {
   dir = mkdtempSync(path.join(os.tmpdir(), "agy-reg-"));
   active = undefined;
   credential = undefined;
-  resetAgyTosWarningForTesting();
   vi.spyOn(console, "warn").mockImplementation(() => {});
 });
 
@@ -501,8 +510,7 @@ describe("registerAgyAcpProvider: catalog", () => {
     ]);
     for (const m of rec.models.values()) {
       expect(m.providerID).toBe(AGY_ACP_PROVIDER_ID);
-      expect(m.variants.map((v: any) => v.id)).toEqual(["low", "medium", "high"]);
-      for (const v of m.variants) expect(v.settings[AGY_ACP_PROVIDER_ID].tier).toBe(v.id);
+      expect(m.variants).toEqual([]);
       expect(m.cost.length).toBeGreaterThan(0);
       for (const c of m.cost) expect([c.input, c.output]).toEqual([0, 0]);
     }
@@ -718,7 +726,7 @@ describe("registerAgyAcpProvider: integration and auth", () => {
   });
 
   it("passes the stored API key to the agy child as GEMINI_API_KEY", async () => {
-    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, { expect: "session/prompt", reply: END }]);
+    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, PROMPT_OK]);
     active = { type: "credential", id: "c1", label: "k", method: "key" };
     credential = { type: "key", key: "AIza-test" };
     const { ctx, rec } = fakeCtx();
@@ -730,7 +738,7 @@ describe("registerAgyAcpProvider: integration and auth", () => {
   });
 
   it("api_key_switch_respawns_process", async () => {
-    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, { expect: "session/prompt", reply: END }]);
+    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, PROMPT_OK]);
     active = { type: "credential", id: "c1", label: "k", method: "key" };
     credential = { type: "key", key: "AIza-first-key" };
     const { ctx, rec } = fakeCtx();
@@ -748,7 +756,7 @@ describe("registerAgyAcpProvider: integration and auth", () => {
   });
 
   it("does not set GEMINI_API_KEY when no key is stored", async () => {
-    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, { expect: "session/prompt", reply: END }]);
+    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, PROMPT_OK]);
     const { ctx, rec } = fakeCtx();
     await register(ctx, { probe: async () => ready(agy.path), env: agy.env });
     await collect((await (await languageModel(rec)).doStream(turn())).stream);
@@ -816,7 +824,7 @@ describe("registerAgyAcpProvider: status", () => {
 
     writeFileSync(
       path.join(dir, "scenario.json"),
-      JSON.stringify([INIT, { expect: "authenticate", reply: {} }, NEW, { expect: "session/prompt", reply: END }]),
+      JSON.stringify([INIT, { expect: "authenticate", reply: {} }, NEW, PROMPT_OK]),
     );
     await collect((await (await languageModel(rec)).doStream(turn("ses-2"))).stream);
     expect(reg.status().status).toBe("ready");
@@ -838,20 +846,11 @@ describe("registerAgyAcpProvider: status", () => {
     await reg.deps.auth();
     expect(probe).toHaveBeenCalledTimes(2);
   });
-
-  it("emits the provider ToS warning once per process", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    await register(fakeCtx().ctx);
-    await register(fakeCtx().ctx);
-    const acp = warn.mock.calls.filter((c) => String(c[0]).includes("google-agy-acp"));
-    expect(acp).toHaveLength(1);
-    expect(String(acp[0][0])).toMatch(/API key/);
-  });
 });
 
 describe("registerAgyAcpProvider: lazy plugin install", () => {
   it("plugin_install_is_lazy", async () => {
-    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, { expect: "session/prompt", reply: END }]);
+    const agy = launcher([INIT, { expect: "authenticate", reply: {} }, NEW, PROMPT_OK]);
     const installer = vi.fn(async () => {});
     const { ctx, rec } = fakeCtx();
     await register(ctx, { probe: async () => ready(agy.path), env: agy.env, installer });

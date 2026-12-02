@@ -29,6 +29,31 @@ const bridgeCall = (id = "t1"): AcpSessionUpdate => ({
   },
 });
 
+describe("agy 429 chat text", () => {
+  const RETRY = "\n⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n";
+  const FINAL = "\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n";
+
+  it("drops retry lines and keeps text that follows", () => {
+    const m = new StreamMapper();
+    expect(m.map(msg(RETRY)).parts).toEqual([]);
+    const parts = m.map(msg("Hello")).parts;
+    expect(parts.map((p) => p.type)).toEqual(["text-start", "text-delta"]);
+    expect(m.rateLimit).toBeUndefined();
+  });
+
+  it("records the final give-up line instead of emitting it", () => {
+    const m = new StreamMapper();
+    expect(m.map(msg(FINAL)).parts).toEqual([]);
+    expect(m.rateLimit).toBe("RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).");
+  });
+
+  it("leaves ordinary text mentioning 429 alone", () => {
+    const m = new StreamMapper();
+    expect(m.map(msg("HTTP 429 means too many requests")).parts).toHaveLength(2);
+    expect(m.rateLimit).toBeUndefined();
+  });
+});
+
 describe("text and reasoning blocks", () => {
   it("groups consecutive chunks and closes on flush", () => {
     const m = new StreamMapper();
@@ -156,6 +181,32 @@ describe("builtins", () => {
     m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_file" });
     expect(m.map({ sessionUpdate: "tool_call_update", toolCallId: "b", status: "in_progress" }).parts).toEqual([]);
     expect(m.map({ sessionUpdate: "tool_call_update", toolCallId: "zz", status: "completed" }).parts).toEqual([]);
+  });
+
+  it("closes provider calls agy never finished when the turn ends", () => {
+    const m = new StreamMapper();
+    m.map({ sessionUpdate: "tool_call", toolCallId: "a", name: "read_file" });
+    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "list_resources" });
+    m.map({ sessionUpdate: "tool_call_update", toolCallId: "a", status: "completed", rawOutput: "ok" });
+    m.map(msg("done"));
+    expect(m.finish()).toEqual([
+      { type: "text-end", id: "text-0" },
+      {
+        type: "tool-result",
+        toolCallId: "b",
+        toolName: "list_resources",
+        result: "agy did not report a result for list_resources",
+        isError: true,
+      },
+    ]);
+    expect(m.finish()).toEqual([]);
+  });
+
+  it("keeps provider calls open on a plain flush", () => {
+    const m = new StreamMapper();
+    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_file" });
+    expect(m.flush()).toEqual([]);
+    expect((m.finish()[0] as any).toolCallId).toBe("b");
   });
 
   it("does not duplicate a re-sent builtin tool_call", () => {

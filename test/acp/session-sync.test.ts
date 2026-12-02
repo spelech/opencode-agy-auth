@@ -66,14 +66,13 @@ describe("hashMessage / fingerprintOf", () => {
     const t1 = { name: "a", inputSchema: {} };
     const t2 = { name: "b", inputSchema: {} };
     const A = { method: "api", identity: "x" };
-    const base = fingerprintOf("s", [t1, t2], A, "m", undefined);
-    expect(fingerprintOf("s", [t2, t1], A, "m", undefined)).toBe(base);
-    expect(fingerprintOf("s2", [t1, t2], A, "m", undefined)).not.toBe(base);
-    expect(fingerprintOf("s", [t1], A, "m", undefined)).not.toBe(base);
-    expect(fingerprintOf("s", [t1, t2], { method: "oauth", identity: "x" }, "m", undefined)).not.toBe(base);
-    expect(fingerprintOf("s", [t1, t2], A, "m2", undefined)).not.toBe(base);
-    expect(fingerprintOf("s", [t1, t2], A, "m", "high")).not.toBe(base);
-    expect(fingerprintOf("s", [t1, t2], { method: "api", identity: "y" }, "m", undefined)).not.toBe(base);
+    const base = fingerprintOf("s", [t1, t2], A, "m");
+    expect(fingerprintOf("s", [t2, t1], A, "m")).toBe(base);
+    expect(fingerprintOf("s2", [t1, t2], A, "m")).not.toBe(base);
+    expect(fingerprintOf("s", [t1], A, "m")).not.toBe(base);
+    expect(fingerprintOf("s", [t1, t2], { method: "oauth", identity: "x" }, "m")).not.toBe(base);
+    expect(fingerprintOf("s", [t1, t2], A, "m2")).not.toBe(base);
+    expect(fingerprintOf("s", [t1, t2], { method: "api", identity: "y" }, "m")).not.toBe(base);
   });
 });
 
@@ -208,6 +207,32 @@ describe("decideSync", () => {
       { text: "no", isError: true },
       { text: "t\n[file-url]", isError: false },
     ]);
+  });
+
+  it("keeps tool-result images and notes other attachments", () => {
+    const hist = [user("a")];
+    const out = {
+      type: "content",
+      value: [
+        { type: "text", text: "shot" },
+        { type: "image-data", data: "AAA", mediaType: "image/png" },
+        { type: "media", data: "BBB", mediaType: "image/jpeg" },
+        { type: "file-data", data: "CCC", mediaType: "image/webp" },
+        { type: "file-data", data: "DDD", mediaType: "application/pdf", filename: "spec.pdf" },
+        { type: "media", data: "EEE", mediaType: "audio/wav" },
+        { type: "image-url", url: "https://x/y.png" },
+      ],
+    };
+    const d = decideSync(rec(hist), [...hist, toolMsg("c", "n", out)], "fp") as any;
+    expect(d.toolResults[0].outcome).toEqual({
+      text: "shot\n[file omitted: spec.pdf]\n[file omitted: audio/wav]\n[image url: https://x/y.png]",
+      isError: false,
+      images: [
+        { data: "AAA", mimeType: "image/png" },
+        { data: "BBB", mimeType: "image/jpeg" },
+        { data: "CCC", mimeType: "image/webp" },
+      ],
+    });
   });
 
   it("interrupted yields catch-up with checkpoint after prefix", () => {

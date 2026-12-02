@@ -10,8 +10,6 @@ import {
   IDLE_TIMEOUT_MS,
   MODE_CONFIG_ID,
   STARTUP_TIMEOUT_MS,
-  THOUGHT_LEVEL_CONFIG_ID,
-  type AgyTier,
 } from "./constants";
 import { createAgyDebugLog } from "./debug";
 import { JsonRpcConnection } from "./rpc";
@@ -70,7 +68,6 @@ export interface NewSessionParams {
   cwd: string;
   systemPromptAppend?: string;
   modelId?: string;
-  tier?: AgyTier;
 }
 
 export interface NewSessionResult {
@@ -113,6 +110,14 @@ export interface AgyExit {
   code: number | null;
   signal: string | null;
   stderrTail: string;
+}
+
+function sessionParams(p: NewSessionParams): Record<string, unknown> {
+  const params: Record<string, unknown> = { cwd: p.cwd, mcpServers: [] };
+  if (p.systemPromptAppend) {
+    params._meta = { antigravity: { systemPrompt: { append: p.systemPromptAppend } } };
+  }
+  return params;
 }
 
 const STDERR_TAIL_BYTES = 4096;
@@ -291,24 +296,25 @@ export class AgyAcpProcess {
   }
 
   async newSession(p: NewSessionParams): Promise<NewSessionResult> {
-    const params: Record<string, unknown> = { cwd: p.cwd, mcpServers: [] };
-    if (p.systemPromptAppend) {
-      params._meta = { antigravity: { systemPrompt: { append: p.systemPromptAppend } } };
-    }
-    const res = await this.rpc<any>("session/new", params);
-    const sessionId: string = res.sessionId;
+    const res = await this.rpc<any>("session/new", sessionParams(p));
+    return this.applySelections(res.sessionId, res, p);
+  }
+
+  /**
+   * Reattaches a session agy persisted earlier (`session/resume` replays no history and keeps the
+   * prompt cache). Rejects when agy no longer knows the session.
+   */
+  async resumeSession(sessionId: string, p: NewSessionParams): Promise<NewSessionResult> {
+    const res = await this.rpc<any>("session/resume", { sessionId, ...sessionParams(p) });
+    return this.applySelections(sessionId, res ?? {}, p);
+  }
+
+  private async applySelections(sessionId: string, res: any, p: NewSessionParams): Promise<NewSessionResult> {
     const models: AcpModelInfo[] = res.models?.availableModels ?? [];
     const currentModelId: string | undefined = res.models?.currentModelId;
 
     if (p.modelId && p.modelId !== currentModelId) {
       await this.rpc("session/set_model", { sessionId, modelId: p.modelId });
-    }
-    if (p.tier) {
-      await this.rpc("session/set_config_option", {
-        sessionId,
-        configId: THOUGHT_LEVEL_CONFIG_ID,
-        value: p.tier,
-      });
     }
     const configMode = Array.isArray(res.configOptions)
       ? res.configOptions.find((o: any) => o?.id === MODE_CONFIG_ID)?.currentValue
